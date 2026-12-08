@@ -178,6 +178,7 @@ def create_app(
     rate_limiter=None,
     audit_logger=None,
     api_key: str = "",
+    device_registry=None,
     webhook_config: dict | None = None,
     cors_origins: list[str] | None = None,
 ) -> FastAPI:
@@ -317,6 +318,15 @@ def create_app(
     # Exposed so WebSocket handlers can authenticate the handshake (the HTTP
     # AuthMiddleware never sees WS upgrade requests). Empty = auth disabled.
     app.state.api_key = api_key
+    # Paired devices (per-device tokens with roles). Only meaningful when
+    # auth is on: without a master key every request is already unrestricted.
+    if device_registry is not None and not api_key:
+        logger.warning(
+            "Device registry ignored: paired-device tokens need an API key "
+            "(jarvis auth create-key)."
+        )
+        device_registry = None
+    app.state.device_registry = device_registry
 
     @app.on_event("shutdown")
     async def _shutdown_managed_runtime() -> None:
@@ -482,6 +492,9 @@ def create_app(
     app.include_router(upload_router)
     app.include_router(research_router)
     app.include_router(analytics_router)
+    from openjarvis.server.device_routes import router as device_router
+
+    app.include_router(device_router)
     include_all_routes(app)
 
     # Restore SendBlue channel bindings from database on startup
@@ -507,7 +520,9 @@ def create_app(
         try:
             from openjarvis.server.auth_middleware import AuthMiddleware
 
-            app.add_middleware(AuthMiddleware, api_key=api_key)
+            app.add_middleware(
+                AuthMiddleware, api_key=api_key, device_registry=device_registry
+            )
         except Exception as exc:
             logger.debug("Auth middleware init skipped: %s", exc)
 

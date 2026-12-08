@@ -6,10 +6,17 @@ import base64
 import logging
 import os
 import secrets
+from typing import Optional
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+
+from openjarvis.security.principal import (
+    Principal,
+    reset_current_principal,
+    set_current_principal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,16 +34,54 @@ def _api_keys_match(presented: str, expected: str) -> bool:
     return secrets.compare_digest(presented_bytes, expected_bytes)
 
 
+#: Endpoints reachable without credentials even when auth is enabled.
+#: ``/v1/devices/pair`` is how a new device redeems its one-time pairing code.
+_PUBLIC_PATHS = frozenset({"/v1/devices/pair"})
+
+
+def resolve_principal(
+    token: str,
+    api_key: str,
+    device_registry=None,  # noqa: ANN001
+) -> Optional[Principal]:
+    """Map a bearer token to the master-key admin or a paired device."""
+    if not token:
+        return None
+    if api_key and _api_keys_match(token, api_key):
+        return Principal.master_key()
+    if device_registry is not None:
+        try:
+            return device_registry.authenticate(token)
+        except Exception:
+            logger.exception("Device token lookup failed")
+    return None
+
+
+def area_denied_detail(principal: Principal, area: Optional[str]) -> str:
+    return (
+        f"Device '{principal.name}' (role '{principal.role}') "
+        f"has no access to the '{area}' area"
+    )
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
     """Validates ``Authorization: Bearer <key>`` on ``/v1/*`` and ``/api/*`` routes.
+
+    Accepts the master API key (full access) or a paired-device token from
+    *device_registry*. A device is limited to its role's API areas, and its
+    :class:`~openjarvis.security.principal.Principal` is bound to the request
+    context so tool dispatch can enforce the role's capabilities.
 
     Webhook routes and health checks are exempt — they use
     per-channel signature verification instead.
     """
 
-    def __init__(self, app, api_key: str = "") -> None:  # noqa: ANN001
+    def __init__(  # noqa: ANN001
+        self, app, api_key: str = "", device_registry=None
+    ) -> None:
         super().__init__(app)
         self._api_key = api_key or os.environ.get("OPENJARVIS_API_KEY", "")
+        self._devices = device_registry
 
     async def dispatch(self, request: Request, call_next):  # noqa: ANN001
         # Browser CORS preflights never carry Authorization, and rejecting
@@ -46,21 +91,41 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # preflight is identified by both headers required by the CORS protocol.
         if self._is_cors_preflight(request):
             return await call_next(request)
-        if self._api_key and self._requires_auth(request.url.path):
-            auth = request.headers.get("Authorization", "")
-            if not auth:
-                return JSONResponse(
-                    {"detail": "Missing Authorization header"},
-                    status_code=401,
-                )
-            scheme, _, token = auth.partition(" ")
-            # Constant-time comparison to avoid leaking the key via timing.
-            if scheme.lower() != "bearer" or not _api_keys_match(token, self._api_key):
-                return JSONResponse(
-                    {"detail": "Invalid API key"},
-                    status_code=401,
-                )
-        return await call_next(request)
+        path = request.url.path
+        if not self._api_key or path in _PUBLIC_PATHS or not self._requires_auth(path):
+            return await call_next(request)
+        auth = request.headers.get("Authorization", "")
+        if not auth:
+            return JSONResponse(
+                {"detail": "Missing Authorization header"},
+                status_code=401,
+            )
+        scheme, _, token = auth.partition(" ")
+        # Constant-time comparison to avoid leaking the key via timing.
+        principal = (
+            resolve_principal(token, self._api_key, self._devices)
+            if scheme.lower() == "bearer"
+            else None
+        )
+        if principal is None:
+            return JSONResponse(
+                {"detail": "Invalid API key"},
+                status_code=401,
+            )
+        from openjarvis.server.devices import area_for_path
+
+        area = area_for_path(path, request.method)
+        if not principal.allows_area(area):
+            return JSONResponse(
+                {"detail": area_denied_detail(principal, area)},
+                status_code=403,
+            )
+        request.state.principal = principal
+        ctx_token = set_current_principal(principal)
+        try:
+            return await call_next(request)
+        finally:
+            reset_current_principal(ctx_token)
 
     @staticmethod
     def _is_cors_preflight(request: Request) -> bool:
@@ -155,6 +220,49 @@ def _offered_websocket_auth(websocket) -> tuple[str, str | None]:  # noqa: ANN00
     if credentials[0] == _WS_KEY_PROTOCOL_PREFIX:
         return "", None
     return credentials[0], _WS_AUTH_PROTOCOL
+
+
+def authenticate_websocket_principal(
+    websocket,  # noqa: ANN001
+    expected_key: str,
+    device_registry=None,  # noqa: ANN001
+) -> tuple[bool, str | None, Optional[Principal]]:
+    """Like :func:`authenticate_websocket`, but also accepts device tokens.
+
+    Returns ``(authorized, subprotocol, principal)``. The caller enforces the
+    principal's area for its own path (see :func:`websocket_area_allowed`).
+    ``principal`` is ``None`` when auth is disabled.
+    """
+    credential_protocol, selected_protocol = _offered_websocket_auth(websocket)
+    if not expected_key:
+        return True, selected_protocol, None
+
+    auth = websocket.headers.get("authorization", "")
+    scheme, _, header_token = auth.partition(" ")
+    candidates: list[str] = []
+    if scheme.lower() == "bearer" and header_token:
+        candidates.append(header_token)
+    if credential_protocol:
+        encoded = credential_protocol[len(_WS_KEY_PROTOCOL_PREFIX) :]
+        try:
+            padded = encoded + "=" * (-len(encoded) % 4)
+            candidates.append(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for token in candidates:
+        principal = resolve_principal(token, expected_key, device_registry)
+        if principal is not None:
+            return True, selected_protocol, principal
+    return False, selected_protocol, None
+
+
+def websocket_area_allowed(principal: Optional[Principal], path: str) -> bool:
+    """Return whether *principal* may open a WebSocket on *path*."""
+    if principal is None:
+        return True
+    from openjarvis.server.devices import area_for_path
+
+    return principal.allows_area(area_for_path(path, "GET"))
 
 
 def authenticate_websocket(

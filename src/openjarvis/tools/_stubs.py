@@ -328,7 +328,10 @@ class ToolExecutor:
         # security floor: a missing (or accidentally weakened) ToolSpec must
         # not turn a privileged built-in into an unguarded tool.
         required_capabilities = list(tool.spec.required_capabilities)
-        if self._capability_policy is not None:
+        from openjarvis.security.principal import get_current_principal
+
+        principal = get_current_principal()
+        if self._capability_policy is not None or principal is not None:
             from openjarvis.security.capabilities import canonical_tool_capabilities
 
             for cap in canonical_tool_capabilities(tool):
@@ -357,6 +360,34 @@ class ToolExecutor:
                         content=(
                             f"Capability '{cap}' denied for"
                             f" agent '{self._agent_id}'"
+                            f" on tool '{tool_call.name}'."
+                        ),
+                        success=False,
+                    )
+
+        # Paired-device role check. A request authenticated with a device
+        # token carries that device's role; its capability grants bound every
+        # tool the request's agent may run, on top of the agent policy above.
+        if principal is not None and not principal.is_admin:
+            for cap in required_capabilities:
+                cap_value = str(getattr(cap, "value", cap))
+                if not principal.allows_capability(cap_value, tool_call.name):
+                    if self._bus:
+                        self._bus.publish(
+                            EventType.CAPABILITY_DENIED,
+                            {
+                                "agent_id": self._agent_id,
+                                "device_id": principal.device_id,
+                                "role": principal.role,
+                                "capability": cap_value,
+                                "tool": tool_call.name,
+                            },
+                        )
+                    return ToolResult(
+                        tool_name=tool_call.name,
+                        content=(
+                            f"Capability '{cap_value}' denied for device"
+                            f" '{principal.name}' (role '{principal.role}')"
                             f" on tool '{tool_call.name}'."
                         ),
                         success=False,

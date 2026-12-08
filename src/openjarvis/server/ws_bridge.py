@@ -65,10 +65,19 @@ def create_ws_router(event_bus: EventBus) -> Any:
 
     @router.websocket("/v1/agents/events")
     async def agent_events(websocket: WebSocket) -> None:
-        from openjarvis.server.auth_middleware import authenticate_websocket
+        from openjarvis.server.auth_middleware import (
+            authenticate_websocket_principal,
+            websocket_area_allowed,
+        )
 
         expected_key = getattr(websocket.app.state, "api_key", "")
-        authorized, subprotocol = authenticate_websocket(websocket, expected_key)
+        authorized, subprotocol, principal = authenticate_websocket_principal(
+            websocket,
+            expected_key,
+            getattr(websocket.app.state, "device_registry", None),
+        )
+        if authorized and not websocket_area_allowed(principal, "/v1/agents/events"):
+            authorized = False
         if not authorized:
             # Closing before accept rejects the HTTP upgrade request.
             await websocket.close(code=1008)

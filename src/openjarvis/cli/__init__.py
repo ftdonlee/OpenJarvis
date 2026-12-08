@@ -197,6 +197,13 @@ if not _DATA_BOUNDARY_BOOTSTRAP:
         pass
 
     try:
+        from openjarvis.cli.devices_cmd import devices
+
+        cli.add_command(devices, "devices")
+    except ImportError:
+        pass
+
+    try:
         from openjarvis.cli.tunnel_cmd import tunnel
 
         cli.add_command(tunnel, "tunnel")
