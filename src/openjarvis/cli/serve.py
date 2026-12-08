@@ -734,6 +734,18 @@ def serve(
 
     check_bind_safety(bind_host, api_key=api_key)
 
+    device_registry = None
+    if api_key:
+        try:
+            from openjarvis.server.devices import DeviceRegistry
+
+            device_registry = DeviceRegistry.default()
+            _n_devices = len(device_registry.list_devices())
+            if _n_devices:
+                console.print(f"  Paired devices: [cyan]{_n_devices}[/cyan]")
+        except Exception as exc:
+            logger.warning("Device registry unavailable: %s", exc)
+
     # Log credential status at startup
     from openjarvis.core.credentials import TOOL_CREDENTIALS, get_credential_status
 
@@ -798,6 +810,7 @@ def serve(
         rate_limiter=sec.rate_limiter,
         audit_logger=sec.audit_logger,
         api_key=api_key,
+        device_registry=device_registry,
         webhook_config=webhook_config,
         cors_origins=cors_origins,
     )

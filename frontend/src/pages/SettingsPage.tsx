@@ -37,6 +37,7 @@ import {
   type MemoryStats,
 } from '../lib/api';
 import { isAutoUpdateDisabled, setAutoUpdateDisabled } from '../components/Desktop/UpdateChecker';
+import { DevicesPanel } from '../components/DevicesPanel';
 
 const CLOUD_KEY_STATUS_CHANGED = 'openjarvis-cloud-key-status-changed';
 
@@ -584,6 +585,17 @@ export function SettingsPage() {
               />
             </SettingRow>
           </Section>
+
+          {/* Devices & roles */}
+          <div id="devices">
+            <Section title="Devices">
+              <DevicesPanel
+                apiKey={settings.apiKey}
+                apiUrl={settings.apiUrl}
+                onTokenChange={(token) => { updateSettings({ apiKey: token }); showSaved(); }}
+              />
+            </Section>
+          </div>
 
           {/* Inference source */}
           <Section title="Inference source">
