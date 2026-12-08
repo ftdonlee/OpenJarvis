@@ -10,7 +10,23 @@ revoked one by one.
     (`jarvis auth create-key`). Without a key the server is unauthenticated
     and every caller already has full access.
 
-## Quick start
+## In the web app
+
+Open **Settings → Devices**.
+
+- **As admin** (master key or an admin device): enter a name, pick a role and
+  how long the login lasts, then **Create code**. Share the code, or copy the
+  link (`…/settings?pair=CODE`), which opens Settings on the other device with
+  the code filled in. The list below shows every paired device: change its
+  role or **Log out** to revoke it. **Roles & permissions** lets you tick the
+  areas per role, set tool capabilities and add new roles.
+- **On the new device**: enter the code under **Pair this device**. The token
+  is stored as this browser's API key. **Log out this device** ends the login.
+
+The link only works if the other device can reach the server's web UI
+(same network, or a tunnel).
+
+## Quick start (CLI)
 
 ```bash
 # On the server: create a one-time code (valid 10 minutes)
